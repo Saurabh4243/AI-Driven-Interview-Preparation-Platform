@@ -16,6 +16,10 @@ from interviews.services import (
     get_final_report,
     list_user_interviews,
     end_interview_and_generate_report,
+    generate_evolution_report,
+    get_career_guidance,
+    schedule_interview,
+    list_scheduled_interviews,
 )
 
 
@@ -30,10 +34,11 @@ def companies_list(request):
 @permission_classes([IsAuthenticated])
 def start_interview(request):
     """
-    Start new interview. Requires: company (str).
+    Start new interview. Requires: company (str), optional: resume (file).
     Returns interview with first question.
     """
     company = (request.data.get("company") or "").strip()
+    mode = (request.data.get("mode") or "HR/Behavioral").strip()
     companies = get_companies()
     if not company or company not in companies:
         return Response(
@@ -48,8 +53,22 @@ def start_interview(request):
     if not user_id:
         return Response({"error": "User not found"}, status=status.HTTP_401_UNAUTHORIZED)
 
+    resume_text = ""
+    resume_file = request.FILES.get("resume")
+    if resume_file:
+        try:
+            import PyPDF2
+            reader = PyPDF2.PdfReader(resume_file)
+            for page in reader.pages:
+                text = page.extract_text()
+                if text:
+                    resume_text += text + "\n"
+        except Exception as e:
+            print(f"Failed to parse resume: {e}")
+            pass
+
     try:
-        interview = create_interview(user_id=user_id, company=company)
+        interview = create_interview(user_id=user_id, company=company, mode=mode, resume_text=resume_text)
     except ValueError as e:
         return Response(
             {"error": str(e)},
@@ -67,7 +86,7 @@ def start_interview(request):
             "company": interview["company"],
             "status": interview["status"],
             "current_question": interview["questions"][0]["text"],
-            "started_at": interview.get("started_at").isoformat() if interview.get("started_at") else None,
+            "started_at": interview.get("started_at").isoformat() + "Z" if interview.get("started_at") else None,
             "time_limit_seconds": interview.get("time_limit_seconds"),
         },
     }, status=status.HTTP_201_CREATED)
@@ -94,7 +113,7 @@ def interview_detail(request, interview_id):
             "current_question_index": interview.get("current_question_index", 0),
             "current_question": current_q,
             "questions": interview.get("questions", []),
-            "started_at": interview.get("started_at").isoformat() if interview.get("started_at") else None,
+            "started_at": interview.get("started_at").isoformat() + "Z" if interview.get("started_at") else None,
             "time_limit_seconds": interview.get("time_limit_seconds"),
         },
     })
@@ -114,6 +133,13 @@ def submit_answer(request, interview_id):
 
     question = (request.data.get("question") or "").strip()
     answer = (request.data.get("answer") or "").strip()
+    duration = request.data.get("duration_seconds")
+    body_language = request.data.get("body_language")
+    if duration is not None:
+        try:
+            duration = int(duration)
+        except ValueError:
+            duration = None
 
     if not question or not answer:
         return Response(
@@ -126,6 +152,8 @@ def submit_answer(request, interview_id):
         user_id=user_id,
         question=question,
         answer=answer,
+        duration_seconds=duration,
+        body_language=body_language,
     )
     if not result:
         return Response({"error": "Interview not found"}, status=status.HTTP_404_NOT_FOUND)
@@ -173,7 +201,7 @@ def my_interviews(request):
                 "id": i["_id"],
                 "company": i["company"],
                 "status": i["status"],
-                "created_at": i.get("created_at").isoformat() if i.get("created_at") else None,
+                "created_at": i.get("created_at").isoformat() + "Z" if i.get("created_at") else None,
             }
             for i in interviews
         ],
@@ -195,6 +223,76 @@ def end_interview(request, interview_id):
         return Response({"error": "Interview not found"}, status=status.HTTP_404_NOT_FOUND)
 
     return Response({"report": report}, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def evolution_report(request):
+    """Get AI evolution report across past interviews."""
+    user_id = _get_user_id(request)
+    if not user_id:
+        return Response({"error": "Unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    report = generate_evolution_report(user_id)
+    if not report:
+        return Response(
+            {"error": "Not enough completed interviews to generate an evolution report."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    return Response({"evolution_report": report})
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def career_guidance(request):
+    """Get AI career guidance based on past interviews and resume."""
+    user_id = _get_user_id(request)
+    if not user_id:
+        return Response({"error": "Unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+
+    guidance = get_career_guidance(user_id)
+    if not guidance:
+        return Response(
+            {"error": "Not enough data (no completed interviews or resume) to generate career guidance."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    return Response({"career_guidance": guidance})
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def create_scheduled_interview(request):
+    """Schedule a future mock interview."""
+    user_id = _get_user_id(request)
+    if not user_id:
+        return Response({"error": "Unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+        
+    company = request.data.get("company")
+    mode = request.data.get("mode", "HR/Behavioral")
+    scheduled_at = request.data.get("scheduled_at")
+    
+    if not company or not scheduled_at:
+        return Response({"error": "Company and scheduled_at are required"}, status=status.HTTP_400_BAD_REQUEST)
+        
+    try:
+        doc = schedule_interview(user_id, company, mode, scheduled_at)
+        return Response({"scheduled_interview": doc}, status=status.HTTP_201_CREATED)
+    except Exception as e:
+        return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def get_scheduled_interviews(request):
+    """List scheduled mock interviews."""
+    user_id = _get_user_id(request)
+    if not user_id:
+        return Response({"error": "Unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+        
+    scheduled = list_scheduled_interviews(user_id)
+    return Response({"scheduled_interviews": scheduled})
 
 
 def _get_user_id(request):
